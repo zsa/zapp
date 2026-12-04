@@ -450,7 +450,7 @@ impl SmpClient {
                 {
                     shrinks += 1;
                     self.request_limit = (self.request_limit / 2).max(self.mtu);
-                    log::warn!(
+                    log::info!(
                         "no reply to a {size}-byte chunk in {waited:?}; \
                          trying {} bytes per request",
                         self.request_limit
@@ -461,7 +461,7 @@ impl SmpClient {
                 // and the device's answer says where to carry on.
                 Err(SmpError::Timeout(_)) if resends < MAX_RESENDS => {
                     resends += 1;
-                    log::warn!(
+                    log::info!(
                         "no reply to the chunk at {off}; sending it again ({resends}/{MAX_RESENDS})"
                     );
                     continue;
