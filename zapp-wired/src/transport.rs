@@ -34,6 +34,10 @@ const NUDGE_EVERY: Duration = Duration::from_secs(1);
 /// The most newlines one read sends; MCUboot has 8 line buffers.
 const NUDGE_MAX: u32 = 4;
 
+/// How long a read waits for more bytes after dropping an undecodable frame
+/// before giving up on the reply.
+const QUIET_AFTER_UNDECODABLE: Duration = Duration::from_millis(500);
+
 /// The half of a transport that does not depend on how frames are split.
 struct Wired<L: IgnitionLink> {
     ignition: Ignition<L>,
@@ -99,18 +103,27 @@ impl<L: IgnitionLink> Wired<L> {
     /// On the left, a read that has received nothing sends wake-up newlines
     /// after [`NUDGE_FIRST`], then every [`NUDGE_EVERY`], at most
     /// [`NUDGE_MAX`] times.
+    ///
+    /// Once this read has dropped a frame that will not decode, it ends after
+    /// [`QUIET_AFTER_UNDECODABLE`] without new bytes rather than at `timeout`.
     fn read(&mut self, timeout: Duration) -> Result<Option<Vec<u8>>, WiredError> {
         let start = Instant::now();
-        let deadline = start + timeout;
+        let mut deadline = start + timeout;
         let mut nudges = 0;
         let mut next_nudge = (self.target == Target::Left).then_some(start + NUDGE_FIRST);
+        let undecodable = self.lines.undecodable();
+        let mut garbled = false;
         loop {
             if let Some(frame) = self.drain()? {
                 return Ok(Some(frame));
             }
+            if !garbled && self.lines.undecodable() > undecodable {
+                garbled = true;
+                deadline = deadline.min(Instant::now() + QUIET_AFTER_UNDECODABLE);
+            }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                self.log_held();
+                self.log_ended(garbled);
                 return Ok(None);
             }
             let until_nudge = next_nudge
@@ -120,7 +133,7 @@ impl<L: IgnitionLink> Wired<L> {
             if bytes.is_empty() {
                 if until_nudge.is_none() {
                     // The link waited out the time there was and nothing came.
-                    self.log_held();
+                    self.log_ended(garbled);
                     return Ok(None);
                 }
                 self.nudge(start);
@@ -129,8 +142,23 @@ impl<L: IgnitionLink> Wired<L> {
                 continue;
             }
             next_nudge = None;
+            if garbled {
+                deadline = (start + timeout).min(Instant::now() + QUIET_AFTER_UNDECODABLE);
+            }
             self.messages.push(&bytes);
         }
+    }
+
+    /// Says why a read came up empty.
+    fn log_ended(&self, garbled: bool) {
+        if garbled {
+            log::debug!(
+                "{:?}: read ended after an undecodable frame and {} ms without more bytes",
+                self.target,
+                QUIET_AFTER_UNDECODABLE.as_millis()
+            );
+        }
+        self.log_held();
     }
 
     /// Sends the left half a lone newline; a failure is only logged.
@@ -625,5 +653,85 @@ mod tests {
         assert_eq!(nudges(&wire.written), 1);
         // The wait after the bytes is the rest of the timeout, not a slice.
         assert!(wire.waits[2] > Duration::from_secs(20));
+    }
+
+    /// A reply line with one symbol that is not base64, as seen on the right.
+    fn garbled(target: Target) -> Vec<u8> {
+        let mut line = nlip::encode_concat(&(0..40u8).collect::<Vec<_>>()).unwrap();
+        line[nlip::START.len() + 5] = b'@';
+        pipe::data(target, &line).unwrap()
+    }
+
+    fn right_with(inbound: Vec<Vec<u8>>) -> RightTransport<Wire> {
+        RightTransport::with_payload_budget(
+            Ignition::new(Wire {
+                inbound: inbound.into(),
+                ..Wire::default()
+            }),
+            1024,
+        )
+    }
+
+    #[test]
+    fn a_read_ends_early_once_a_reply_will_not_decode() {
+        let mut transport = right_with(vec![garbled(Target::Right)]);
+        assert_eq!(transport.read(Duration::from_secs(30)).unwrap(), None);
+        let wire = transport.into_ignition().into_link();
+        assert!(*wire.waits.last().unwrap() <= QUIET_AFTER_UNDECODABLE);
+    }
+
+    #[test]
+    fn a_stale_tail_alone_still_waits_out_the_timeout() {
+        let previous =
+            nlip::encode_concat(&(0..300u32).map(|b| b as u8).collect::<Vec<_>>()).unwrap();
+        let mut transport = right_with(vec![
+            pipe::data(Target::Right, &previous[120..391]).unwrap(),
+            pipe::data(Target::Right, b"\x04\x14AAAA\n").unwrap(),
+        ]);
+        assert_eq!(transport.read(Duration::from_secs(30)).unwrap(), None);
+        assert!(transport.discarded() > 0);
+        let wire = transport.into_ignition().into_link();
+        assert!(*wire.waits.last().unwrap() > Duration::from_secs(20));
+    }
+
+    #[test]
+    fn a_good_frame_behind_an_undecodable_one_still_arrives() {
+        let frame = b"the reply".to_vec();
+        let mut transport = right_with(vec![
+            garbled(Target::Right),
+            pipe::data(Target::Right, &nlip::encode_concat(&frame).unwrap()).unwrap(),
+        ]);
+        assert_eq!(
+            transport.read(Duration::from_secs(30)).unwrap(),
+            Some(frame)
+        );
+    }
+
+    #[test]
+    fn an_undecodable_frame_does_not_cut_short_the_next_read() {
+        let frame = b"the reply".to_vec();
+        let mut transport = right_with(vec![
+            garbled(Target::Right),
+            pipe::data(Target::Right, &nlip::encode_concat(&frame).unwrap()).unwrap(),
+        ]);
+        assert_eq!(
+            transport.read(Duration::from_secs(30)).unwrap(),
+            Some(frame)
+        );
+        assert_eq!(transport.read(Duration::from_secs(30)).unwrap(), None);
+        let wire = transport.into_ignition().into_link();
+        assert!(*wire.waits.last().unwrap() > Duration::from_secs(20));
+    }
+
+    #[test]
+    fn bytes_after_an_undecodable_frame_keep_the_read_open() {
+        let frame = b"the reply".to_vec();
+        let message = pipe::data(Target::Right, &nlip::encode_concat(&frame).unwrap()).unwrap();
+        let (front, back) = message.split_at(message.len() / 2);
+        let mut transport = right_with(vec![garbled(Target::Right), front.to_vec(), back.to_vec()]);
+        assert_eq!(
+            transport.read(Duration::from_secs(30)).unwrap(),
+            Some(frame)
+        );
     }
 }

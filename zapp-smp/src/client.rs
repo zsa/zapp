@@ -35,6 +35,12 @@ const MAX_STALLS: u32 = 3;
 /// Enough to walk a 2.4 KiB request back down to one write.
 const MAX_SHRINKS: u32 = 4;
 
+/// How many times in a row an upload may resend a chunk whose reply never came.
+///
+/// Safe because both mcumgr and MCUboot's serial recovery answer a chunk at an
+/// offset they did not expect with the offset they want, writing nothing.
+const MAX_RESENDS: u32 = 3;
+
 /// Bench knob: milliseconds to sleep after every acknowledged upload chunk.
 /// Unset, zero or unparsable means no pacing.
 fn upload_pace() -> Option<Duration> {
@@ -405,6 +411,7 @@ impl SmpClient {
         let mut off = 0u32;
         let mut stalls = 0;
         let mut shrinks = 0;
+        let mut resends = 0;
         on_progress(FlashProgress::Writing {
             bytes_written: 0,
             total_bytes: data.len(),
@@ -450,8 +457,18 @@ impl SmpClient {
                     );
                     continue;
                 }
+                // A reply lost on the way back. The chunk goes again as it was,
+                // and the device's answer says where to carry on.
+                Err(SmpError::Timeout(_)) if resends < MAX_RESENDS => {
+                    resends += 1;
+                    log::warn!(
+                        "no reply to the chunk at {off}; sending it again ({resends}/{MAX_RESENDS})"
+                    );
+                    continue;
+                }
                 Err(err) => return Err(err),
             };
+            resends = 0;
             let next = img::advance(off, size as u32, total, img::parse_upload(&reply)?.off)?;
             // mcumgr resumes an upload whose hash it already holds — and after
             // any swap the spare slot holds the image that was swapped out, so
@@ -957,6 +974,108 @@ mod tests {
         let err = client.upload(0, &[0x42; 5000], &|_| {}).unwrap_err();
         assert!(matches!(err, SmpError::Timeout(_)), "{err:?}");
         assert_eq!(client.request_limit(), 249);
+    }
+
+    /// Loses the replies to the upload requests at these positions, counting
+    /// from zero.
+    struct Lossy {
+        inner: FakeDevice,
+        lose: Vec<usize>,
+        uploads: usize,
+    }
+
+    impl SmpTransport for Lossy {
+        fn mtu(&self) -> usize {
+            self.inner.mtu()
+        }
+        fn write(&mut self, value: &[u8]) -> Result<(), crate::TransportError> {
+            let before = self.inner.requests.lock().unwrap().len();
+            let out = self.inner.write(value);
+            let requests = self.inner.requests.lock().unwrap().clone();
+            if requests.len() > before && requests.last() == Some(&(img::GROUP, img::CMD_UPLOAD)) {
+                if self.lose.contains(&self.uploads) {
+                    self.inner.outgoing.clear();
+                }
+                self.uploads += 1;
+            }
+            out
+        }
+        fn read(&mut self, timeout: Duration) -> Result<Option<Vec<u8>>, crate::TransportError> {
+            self.inner.read(timeout)
+        }
+    }
+
+    type Requests = Arc<Mutex<Vec<(u16, u8)>>>;
+
+    /// A client sized the way the wired path is: request limit at the MTU.
+    fn lossy(lose: Vec<usize>) -> (SmpClient, Requests) {
+        let mut device = FakeDevice::new(249);
+        device.buffers = None;
+        let requests = Arc::clone(&device.requests);
+        let client = SmpClient::new(Box::new(Lossy {
+            inner: device,
+            lose,
+            uploads: 0,
+        }))
+        .with_timeout(Duration::from_millis(5));
+        assert_eq!(client.request_limit(), client.mtu());
+        (client, requests)
+    }
+
+    fn upload_count(requests: &Mutex<Vec<(u16, u8)>>) -> usize {
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| **request == (img::GROUP, img::CMD_UPLOAD))
+            .count()
+    }
+
+    #[test]
+    fn a_lost_upload_reply_is_answered_by_sending_the_chunk_again() {
+        let image: Vec<u8> = (0..2000u32).map(|byte| (byte % 251) as u8).collect();
+        let (mut client, requests) = lossy(vec![0]);
+        client.upload(0, &image, &|_| {}).unwrap();
+        let (mut clean, clean_requests) = lossy(vec![]);
+        clean.upload(0, &image, &|_| {}).unwrap();
+        assert_eq!(upload_count(&requests), upload_count(&clean_requests) + 1);
+    }
+
+    #[test]
+    fn a_lost_reply_mid_upload_resumes_from_the_offset_the_device_holds() {
+        let image: Vec<u8> = (0..2000u32).map(|byte| (byte % 251) as u8).collect();
+        let landed = Arc::new(Mutex::new(Vec::new()));
+        let mut device = FakeDevice::new(249);
+        device.buffers = None;
+        let requests = Arc::clone(&device.requests);
+        let mut client = SmpClient::new(Box::new(Lossy {
+            inner: device,
+            lose: vec![2, 3, 4, 6],
+            uploads: 0,
+        }))
+        .with_timeout(Duration::from_millis(5));
+        let progress = Arc::clone(&landed);
+        client
+            .upload(0, &image, &move |step| {
+                if let FlashProgress::Writing { bytes_written, .. } = step {
+                    progress.lock().unwrap().push(bytes_written);
+                }
+            })
+            .unwrap();
+        let seen = landed.lock().unwrap().clone();
+        assert_eq!(seen.last(), Some(&image.len()));
+        assert!(seen.windows(2).all(|pair| pair[0] <= pair[1]), "{seen:?}");
+        assert!(upload_count(&requests) > 4);
+    }
+
+    #[test]
+    fn resends_are_bounded_and_end_in_the_timeout() {
+        let image = vec![0x42; 2000];
+        // The first reply and every resend of it.
+        let (mut client, requests) = lossy(vec![0, 1, 2, 3]);
+        let err = client.upload(0, &image, &|_| {}).unwrap_err();
+        assert!(matches!(err, SmpError::Timeout(_)), "{err:?}");
+        assert_eq!(upload_count(&requests), 1 + MAX_RESENDS as usize);
     }
 
     fn declaration() -> session::Declaration {

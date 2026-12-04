@@ -452,6 +452,16 @@ impl FakeDevice {
                 .unwrap_or(0);
             self.uploads.lock().unwrap().push(image);
         }
+        // A chunk sent again after its reply was lost: answered with the offset
+        // wanted next, nothing written, the way mcumgr and MCUboot do.
+        if (off as usize) < self.image.len() {
+            let reply = vec![
+                ("rc", cbor::uint(0)),
+                ("off", cbor::uint(self.image.len() as u32)),
+            ];
+            self.answer(header, cbor::map(reply));
+            return;
+        }
         assert_eq!(off as usize, self.image.len(), "the device was sent a gap");
 
         let taken = match self.accept {

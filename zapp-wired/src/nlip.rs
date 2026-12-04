@@ -221,6 +221,9 @@ pub struct LineAssembler {
     base64: Vec<u8>,
     /// Bytes thrown away for want of a marker, over this assembler's life.
     discarded: usize,
+    /// Frames dropped because their base64, length or checksum failed, over
+    /// this assembler's life.
+    undecodable: usize,
 }
 
 impl LineAssembler {
@@ -295,6 +298,7 @@ impl LineAssembler {
                 // every line after it too, and the reply that matters may well
                 // be the next thing on the wire.
                 Err(err) => {
+                    self.undecodable += 1;
                     self.count(self.base64.len(), "of a frame that will not decode");
                     log::debug!("the frame was dropped because {err}");
                     self.base64.clear();
@@ -374,6 +378,14 @@ impl LineAssembler {
     /// worth being able to say out loud after a transfer that went wrong.
     pub fn discarded(&self) -> usize {
         self.discarded
+    }
+
+    /// Frames this assembler has dropped because they would not decode.
+    ///
+    /// Unlike [`Self::discarded`], a markerless tail or an orphan continuation
+    /// never counts here: only a frame whose base64, length or checksum failed.
+    pub fn undecodable(&self) -> usize {
+        self.undecodable
     }
 }
 
@@ -582,6 +594,7 @@ mod tests {
         assert_eq!(assembler.take(), None);
         // The whole line, markers and newline included: what came off the wire.
         assert_eq!(assembler.discarded(), 7);
+        assert_eq!(assembler.undecodable(), 0);
 
         // And the frame behind it still arrives.
         assembler.push(&encode_concat(b"after").unwrap());
@@ -648,9 +661,21 @@ mod tests {
         assembler.push(&line);
         assert_eq!(assembler.take(), None);
         assert!(assembler.discarded() > 0);
+        assert_eq!(assembler.undecodable(), 1);
 
         assembler.push(&encode_concat(b"after").unwrap());
         assert_eq!(assembler.take(), Some(b"after".to_vec()));
+    }
+
+    #[test]
+    fn a_line_with_a_symbol_outside_base64_counts_as_undecodable() {
+        let mut line = encode_concat(&(0..20u8).collect::<Vec<_>>()).unwrap();
+        line[START.len() + 5] = b'@';
+        let mut assembler = LineAssembler::default();
+        assembler.push(&line);
+        assert_eq!(assembler.take(), None);
+        assert_eq!(assembler.undecodable(), 1);
+        assert_eq!(assembler.pending(), 0);
     }
 
     // ---- Joining the stream part-way through ---------------------------
@@ -679,6 +704,7 @@ mod tests {
         assembler.push(&wire);
         assert_eq!(assembler.take(), Some(frame));
         assert!(assembler.discarded() > 0);
+        assert_eq!(assembler.undecodable(), 0);
         assert_eq!(assembler.pending(), 0);
     }
 
