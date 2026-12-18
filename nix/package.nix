@@ -14,19 +14,12 @@ let
       [
         ../Cargo.toml
         ../Cargo.lock
-        ../zapp
-        ../zapp-core
-        ../zapp-oryx
-        ../zapp-hid-proto
-        ../zapp-smp
-        ../zapp-update
-        ../zapp-wired
-        ../zapp-ble
       ]
+      ++ map (member: ../. + "/${member}") (lib.importTOML ../Cargo.toml).workspace.members
       ++ lib.optional (!stdenv.isDarwin) ../udev
     );
   };
-  cargoToml = builtins.fromTOML (builtins.readFile ../zapp/Cargo.toml);
+  cargoToml = fromTOML (builtins.readFile ../zapp/Cargo.toml);
 in
 rustPlatform.buildRustPackage {
   pname = cargoToml.package.name;
@@ -35,7 +28,8 @@ rustPlatform.buildRustPackage {
   cargoLock.lockFile = ../Cargo.lock;
 
   nativeBuildInputs = [ pkg-config ];
-  buildInputs = [ libusb1 cacert ];
+  buildInputs = [ libusb1 ];
+  nativeCheckInputs = [ cacert ];
 
   postInstall = lib.optionalString stdenv.isLinux ''
     install -Dm644 udev/50-zsa.rules $out/lib/udev/rules.d/50-zsa.rules
