@@ -8,7 +8,9 @@ license-file = "../LICENSE.md"
 
 [dependencies]
 futures-lite = "2"
-hidapi = "2"
+# macos-shared-device: hidapi otherwise seizes the board on macOS, so only one
+# app (Keymapp, Kontroll) can talk to it at a time, as Linux and Windows never do.
+hidapi = { version = "2", features = ["macos-shared-device"] }
 log = "0.4"
 nusb = "0.2"
 thiserror = "2"
