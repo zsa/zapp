@@ -155,8 +155,8 @@ impl Event {
                 }
             }
             0x0D => pick(on, "firmware update started", "firmware update ended").into(),
-            FREEZE => format!("left half froze, stalled {a:#04x}, restarting"),
-            FATAL => format!("left half crashed, code {a}, restarting"),
+            FREEZE => format!("left half froze, stalled: {}, restarting", names(a, &QUEUES)),
+            FATAL => format!("left half crashed, {}, restarting", fatal_reason(a)),
             0x10 => "freeze record marked as reported".into(),
             0x11 => pick(a == 2, "switching off, battery empty", "switching off").into(),
             0x12 => skipped(a, b),
@@ -268,7 +268,11 @@ impl Event {
             },
             0x29 if a == 1 && b == 1 => "shutting down, asked over the cable".into(),
             0x29 => format!("shutting down, {}", right_off(a)),
-            0x2A => format!("crashed, code {a}, at image + {:#x}, restarting", u32::from(b) * 16),
+            0x2A => format!(
+                "crashed, {}, at image + {:#x}, restarting",
+                fatal_reason(a),
+                u32::from(b) * 16
+            ),
             0x2B => {
                 let part = match a {
                     1 => "key bus".into(),
@@ -321,6 +325,27 @@ impl Event {
             _ => return None,
         })
     }
+}
+
+/// What the left half watches for a freeze.
+const QUEUES: [&str; 4] = ["system work queue", "hid_wq", "slow_wq", "main loop"];
+
+/// Zephyr's `k_fatal_error_reason` and its Cortex-M ones.
+fn fatal_reason(code: u8) -> String {
+    let what = match code {
+        0 => "CPU exception",
+        1 => "unhandled interrupt",
+        2 => "stack overflow",
+        3 => "kernel oops",
+        4 => "kernel panic",
+        16..=21 => "memory fault",
+        22..=28 => "bus fault",
+        32 => "stack overflow",
+        29..=36 => "usage fault",
+        37 => "secure fault",
+        n => return format!("code {n}"),
+    };
+    format!("{what} ({code})")
 }
 
 /// BCHGERRREASON's bits.
@@ -441,7 +466,7 @@ fn power_reset(bits: u8) -> String {
 /// nPM1300 RSTCAUSE.
 fn power_cause(bits: u8) -> String {
     if bits & 0x20 != 0 {
-        format!("battery voltage too low ({bits:#04x})")
+        format!("supply voltage too low, an empty battery or a short dip ({bits:#04x})")
     } else {
         format!("reset cause {bits:#04x}")
     }
@@ -623,7 +648,7 @@ mod tests {
         assert_eq!(
             event(9, 0x20, 0x20, 0).text(),
             "right half: started, cause: none recorded (0x0), \
-             power chip: battery voltage too low (0x20)"
+             power chip: supply voltage too low, an empty battery or a short dip (0x20)"
         );
         assert_eq!(event(9, 0x11, 1, 0).text(), "switching off");
         assert_eq!(event(9, 0x21, 0, 0).text(), "right half: lost the left half");
