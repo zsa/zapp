@@ -83,6 +83,18 @@ pub struct Board {
 /// Everything [`render`] needs, read over a connection whose handshake is
 /// done, on either transport. The same reads `zapp report` makes.
 pub fn collect_on(conn: &HidConnection, tool: &str, written: &str, board: &Board) -> Parts {
+    let events = freeze::read(conn, BLOB_EVENTS, usize::MAX);
+    collect_with(conn, tool, written, board, events)
+}
+
+/// [`collect_on`] with the event log already read.
+pub fn collect_with(
+    conn: &HidConnection,
+    tool: &str,
+    written: &str,
+    board: &Board,
+    events: BlobRead,
+) -> Parts {
     let wired = devices::wired_report_from(
         crate::probe::report_on(conn, board.protocol, true, true, true),
         true,
@@ -108,7 +120,6 @@ pub fn collect_on(conn: &HidConnection, tool: &str, written: &str, board: &Board
     .map(|read| read.text)
     .map_err(|err| format!("{err:#}"));
     let freeze_read = freeze::read(conn, BLOB_FREEZE, usize::MAX);
-    let events_read = freeze::read(conn, BLOB_EVENTS, usize::MAX);
 
     Parts {
         tool: tool.to_string(),
@@ -119,7 +130,7 @@ pub fn collect_on(conn: &HidConnection, tool: &str, written: &str, board: &Board
             .as_ref()
             .map(freeze::summary),
         freeze: freeze_read,
-        events: events_read,
+        events,
     }
 }
 

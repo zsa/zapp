@@ -186,10 +186,11 @@ fn pick(on: bool, yes: &'static str, no: &'static str) -> &'static str {
     if on { yes } else { no }
 }
 
+/// Numbered from 1, as the computer names them.
 fn slot(slot: u8) -> String {
     match slot {
         0xFF => "none".into(),
-        n => n.to_string(),
+        n => (u16::from(n) + 1).to_string(),
     }
 }
 
@@ -320,7 +321,7 @@ mod tests {
     fn lines_name_the_reason() {
         assert_eq!(
             event(0, BLE_DISCONNECTED, 1, 0x08).text(),
-            "Bluetooth disconnected, slot 1, reason 0x08 radio link lost"
+            "Bluetooth disconnected, slot 2, reason 0x08 radio link lost"
         );
         assert_eq!(
             event(0x40, BOOT, 0, 12).text(),

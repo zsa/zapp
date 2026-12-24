@@ -152,10 +152,14 @@ pub fn report_on(
     slots: bool,
 ) -> Option<(UsbTelemetry, Option<RadioInfo>, Vec<HostSlot>)> {
     let mut probe = Probe { conn, protocol };
-    let telemetry = probe.ask(CMD_GET_TELEMETRY, |event| match event {
-        HidEvent::Telemetry(telemetry) => Some(telemetry),
-        _ => None,
-    })?;
+    // Everything below hangs on this answer, so one lost is asked for again.
+    let mut ask = || {
+        probe.ask(CMD_GET_TELEMETRY, |event| match event {
+            HidEvent::Telemetry(telemetry) => Some(telemetry),
+            _ => None,
+        })
+    };
+    let telemetry = ask().or_else(ask)?;
     // Asked for every listing, verbose or not: the charger phase words the
     // board's own line, and the two wordings must not differ.
     let charge = probe.ask(CMD_GET_CHARGE_TELEMETRY, |event| match event {
