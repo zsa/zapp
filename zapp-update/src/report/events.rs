@@ -121,8 +121,64 @@ impl Event {
             FREEZE => format!("left half froze, stalled {a:#04x}, restarting"),
             FATAL => format!("left half crashed, code {a}, restarting"),
             0x10 => "freeze record marked as reported".into(),
+            0x11 => pick(a == 2, "switching off, battery empty", "switching off").into(),
+            0x20..=0x2A => format!("right half: {}", self.right_text()),
             _ => format!("event {code:#04x}, a {a}, b {b}, t {t}"),
         }
+    }
+}
+
+impl Event {
+    /// The right half's own events, `zsa_right_events.h` in the firmware.
+    fn right_text(&self) -> String {
+        let Self { code, a, b, .. } = *self;
+        let on = a != 0;
+        let result = |what: &str| match on {
+            true => format!("{what} ready"),
+            false => format!("{what} failed, error {b}"),
+        };
+        match code {
+            0x20 => {
+                let power = match a {
+                    0xFF => "power chip not read".into(),
+                    0 => "power chip: no reset".into(),
+                    bits => format!("power chip: {}", power_cause(bits)),
+                };
+                format!("started, cause: {}, {power}", reset_cause(u32::from(b)))
+            }
+            0x21 => pick(on, "hears the left half", "lost the left half").into(),
+            0x22 => {
+                let kind = pick(a & 1 != 0, "fast", "full");
+                match a >> 1 {
+                    0 => format!("radio left channel {b} to recover ({kind})"),
+                    n => format!("radio left channel {b} to recover ({kind}), {n} more since the last one logged"),
+                }
+            }
+            0x23 => pick(on, "halves joined by cable", "cable between the halves gone").into(),
+            0x24 => pick(on, "USB power present", "USB power gone").into(),
+            0x25 => result("lights"),
+            0x26 if b == 0 => format!("light settings were lost ({a:#04x}), rewritten"),
+            0x26 => format!("light settings were lost ({a:#04x}), rewrite failed, error {b}"),
+            0x27 => result("keys"),
+            0x28 => format!("radio restart failed, error {b}"),
+            0x29 => match a {
+                1 => "shutting down, the left half asked".into(),
+                2 => "shutting down, battery empty".into(),
+                3 => "shutting down, left half silent too long".into(),
+                4 => "shutting down, battery empty at start".into(),
+                n => format!("shutting down, reason {n}"),
+            },
+            _ => format!("crashed, code {a}, at image + {:#x}, restarting", u32::from(b) * 16),
+        }
+    }
+}
+
+/// nPM1300 RSTCAUSE.
+fn power_cause(bits: u8) -> String {
+    if bits & 0x20 != 0 {
+        format!("battery voltage too low ({bits:#04x})")
+    } else {
+        format!("reset cause {bits:#04x}")
     }
 }
 
@@ -271,6 +327,14 @@ mod tests {
             "left half started, boot 12, cause: software reset (0x40)"
         );
         assert_eq!(event(0, RIGHT_LINK, 0, 0).text(), "right half radio link lost");
+        assert_eq!(
+            event(9, 0x20, 0x20, 0).text(),
+            "right half: started, cause: none recorded (0x0), \
+             power chip: battery voltage too low (0x20)"
+        );
+        assert_eq!(event(9, 0x11, 1, 0).text(), "switching off");
+        assert_eq!(event(9, 0x21, 0, 0).text(), "right half: lost the left half");
+        assert_eq!(event(9, 0x25, 0, 5).text(), "right half: lights failed, error 5");
         assert_eq!(event(7, 0x7F, 1, 2).text(), "event 0x7f, a 1, b 2, t 7");
     }
 }
