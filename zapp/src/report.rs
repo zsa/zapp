@@ -155,9 +155,10 @@ mod tests {
     }
 
     #[test]
-    fn missing_blobs_leave_no_line() {
+    fn missing_blobs_say_why() {
         let text = render(&parts(BlobRead::None, BlobRead::Unsupported));
-        assert!(text.ends_with("== left half blobs\n"));
+        assert!(text.contains("\nfreeze not read: none on the keyboard\n"), "{text}");
+        assert!(text.contains("\nevents not read: "), "{text}");
         assert!(!text.contains("freeze:") && !text.contains("events:"));
     }
 

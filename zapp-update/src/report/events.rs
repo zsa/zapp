@@ -135,23 +135,23 @@ impl Event {
             0x09 if on => "pairing finished".into(),
             0x09 => format!("pairing failed, security error {b}"),
             RIGHT_LINK => match a {
-                0 if b == 1 => "right half radio link off, the halves are joined by cable".into(),
-                0 if b == 2 => "right half radio link off, this half stopped it".into(),
-                0 => "right half radio link lost".into(),
-                1 => "right half radio link up".into(),
+                0 if b == 1 => "radio between the halves off, they are joined by cable".into(),
+                0 if b == 2 => "radio between the halves off, the left half stopped it".into(),
+                0 => "radio between the halves lost".into(),
+                1 => "radio between the halves up".into(),
                 2 => "right half runs a different firmware version".into(),
-                n => format!("right half radio link state {n}"),
+                n => format!("radio between the halves, state {n}"),
             },
-            0x0B => pick(on, "main chip link up", "main chip restarted").into(),
+            0x0B => pick(on, "main chip (left half) connected", "main chip (left half) restarted").into(),
             0x0C => {
                 let state = match a {
-                    0 => "keyboard active".into(),
+                    0 => "keyboard awake".into(),
                     2 => "keyboard asleep".into(),
                     n => format!("keyboard idle, step {n}"),
                 };
                 match b {
                     0 => state,
-                    n => format!("{state} ({n} changes before it not logged)"),
+                    n => format!("{state} ({n} earlier sleep or wake changes left out)"),
                 }
             }
             0x0D => pick(on, "firmware update started", "firmware update ended").into(),
@@ -188,7 +188,7 @@ impl Event {
                 };
                 let from = match b {
                     0 => "set by the computer".into(),
-                    1 => "cleared at the connection".into(),
+                    1 => "reset when the computer connected".into(),
                     2 => "restored from the last time".into(),
                     n => format!("source {n}"),
                 };
@@ -242,8 +242,8 @@ impl Event {
             0x22 => {
                 let kind = pick(a & 1 != 0, "fast", "full");
                 match a >> 1 {
-                    0 => format!("radio left channel {b} to recover ({kind})"),
-                    n => format!("radio left channel {b} to recover ({kind}), {n} more since the last one logged"),
+                    0 => format!("radio trouble, moved off channel {b} ({kind} search)"),
+                    n => format!("radio trouble, moved off channel {b} ({kind} search), {n} more since the last one logged"),
                 }
             }
             0x23 if on => "reached by the main chip over the cable".into(),
@@ -377,7 +377,7 @@ fn skipped(code: u8, count: u16) -> String {
         0x07 => "Bluetooth slot",
         0x08 => "pairing window",
         0x09 => "pairing result",
-        0x0A => "right half radio link",
+        0x0A => "radio between the halves",
         0x0B => "main chip link",
         0x0C => "idle",
         0x0D => "firmware update",
@@ -399,16 +399,16 @@ fn skipped(code: u8, count: u16) -> String {
         0x2F => "key bus",
         0x30 => "stall",
         0x34 => "events dropped",
-        n => return format!("{count} more events {n:#04x} not logged"),
+        n => return format!("repeated: {count} more events {n:#04x} before this, left out"),
     };
-    format!("{count} more \"{what}\" events not logged")
+    format!("repeated: {count} more \"{what}\" before this, left out")
 }
 
 /// Zephyr's `bt_security_err`.
 fn security_error(error: u16) -> String {
     match error {
         1 => "authentication failed".into(),
-        2 => "the pairing key is missing on one side".into(),
+        2 => "the computer or the keyboard no longer has the pairing key".into(),
         3 => "no out-of-band data".into(),
         4 => "security level not reached".into(),
         5 => "pairing not supported".into(),
@@ -433,7 +433,7 @@ fn power_chip(step: u8, value: u16) -> String {
 
 fn power_reset(bits: u8) -> String {
     match bits {
-        0 => "power chip: no reset".into(),
+        0 => "power chip: no fault recorded".into(),
         bits => format!("power chip: {}", power_cause(bits)),
     }
 }
@@ -475,7 +475,7 @@ fn hci_reason(reason: u16) -> String {
     let meaning = match reason {
         0x05 => "authentication failure",
         0x06 => "key missing",
-        0x08 => "radio link lost",
+        0x08 => "signal to the computer lost",
         0x13 => "ended by the computer",
         0x14 => "computer low on resources",
         0x15 => "computer powering off",
@@ -613,13 +613,13 @@ mod tests {
     fn lines_name_the_reason() {
         assert_eq!(
             event(0, BLE_DISCONNECTED, 1, 0x08).text(),
-            "Bluetooth disconnected, slot 2, reason 0x08 radio link lost"
+            "Bluetooth disconnected, slot 2, reason 0x08 signal to the computer lost"
         );
         assert_eq!(
             event(0x40, BOOT, 0, 12).text(),
             "left half started, boot 12, cause: software reset (0x40)"
         );
-        assert_eq!(event(0, RIGHT_LINK, 0, 0).text(), "right half radio link lost");
+        assert_eq!(event(0, RIGHT_LINK, 0, 0).text(), "radio between the halves lost");
         assert_eq!(
             event(9, 0x20, 0x20, 0).text(),
             "right half: started, cause: none recorded (0x0), \
@@ -638,7 +638,7 @@ mod tests {
         );
         assert_eq!(
             event(9, 0x12, 0x0A, 40).text(),
-            "40 more \"right half radio link\" events not logged"
+            "repeated: 40 more \"radio between the halves\" before this, left out"
         );
         assert_eq!(event(7, 0x7F, 1, 2).text(), "event 0x7f, a 1, b 2, t 7");
     }
