@@ -28,7 +28,7 @@ pub struct Parts {
 }
 
 /// The file's text. Blob lines are `freeze: <base64>` and `events: <base64>`,
-/// present only when read.
+/// or say why the blob was not read.
 pub fn render(parts: &Parts) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "{} report", parts.tool);
@@ -54,6 +54,9 @@ pub fn render(parts: &Parts) -> String {
     for (name, read) in [("freeze", &parts.freeze), ("events", &parts.events)] {
         if let BlobRead::Data(bytes) = read {
             let _ = writeln!(out, "{name}: {}", BASE64.encode(bytes));
+        } else {
+            let why = freeze::problem(read).unwrap_or_else(|| "none on the keyboard".into());
+            let _ = writeln!(out, "{name} not read: {why}");
         }
     }
     out
@@ -165,6 +168,9 @@ mod tests {
         assert_eq!(parts.events, BlobRead::Unsupported);
         let text = render(&parts);
         assert!(text.starts_with("keymapp 0.1.0 report\nwritten: 2026-11-10 14:03:22 +07:00\n"));
-        assert!(text.ends_with("== left half blobs\n"));
+        assert!(text.ends_with(
+            "== left half blobs\nfreeze not read: the keyboard firmware did not answer\n\
+             events not read: the keyboard firmware did not answer\n"
+        ));
     }
 }
