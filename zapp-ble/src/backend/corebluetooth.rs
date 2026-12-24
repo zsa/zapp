@@ -1372,6 +1372,18 @@ fn describe(error: Option<&NSError>) -> Option<String> {
     error.map(|error| error.localizedDescription().to_string())
 }
 
+/// [`describe`] with the error's domain and code, for the log.
+fn describe_with_code(error: Option<&NSError>) -> Option<String> {
+    error.map(|error| {
+        format!(
+            "{} [{} {}]",
+            error.localizedDescription(),
+            error.domain(),
+            error.code()
+        )
+    })
+}
+
 struct DelegateIvars {
     shared: Arc<Shared>,
     /// Every peripheral CoreBluetooth has handed over, kept so it can be
@@ -1499,6 +1511,11 @@ define_class!(
             peripheral: &CBPeripheral,
             error: Option<&NSError>,
         ) {
+            log::debug!(
+                "{} failed to connect: {}",
+                key_of(peripheral),
+                describe_with_code(error).unwrap_or_else(|| "no reason given".into())
+            );
             let why = describe(error).unwrap_or_else(|| "CoreBluetooth gave no reason".into());
             self.ivars().shared.update(|events| {
                 events.links.entry(key_of(peripheral)).or_default().failed = Some(why);
@@ -1513,7 +1530,7 @@ define_class!(
             error: Option<&NSError>,
         ) {
             let key = key_of(peripheral);
-            let why = describe(error).unwrap_or_else(|| "disconnected".into());
+            let why = describe_with_code(error).unwrap_or_else(|| "disconnected".into());
             log::debug!("{key} disconnected: {why}");
             self.forget_watched(&key);
             self.ivars().shared.update(|events| {

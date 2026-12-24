@@ -7,6 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -63,13 +64,16 @@ pub struct Bluez {
     synced: HashSet<String>,
     /// Ticks when BlueZ says something changed.
     changes: Receiver<()>,
+    /// Object paths of our boards, whose disconnects are logged.
+    boards: Arc<Mutex<HashSet<String>>>,
 }
 
 impl Bluez {
     pub fn connect() -> Result<Self, BleError> {
         let connection = Connection::system().map_err(platform)?;
         let objects = ObjectManagerProxy::new(&connection, BLUEZ, "/").map_err(platform)?;
-        let changes = watch_signals(&connection)?;
+        let boards = Arc::default();
+        let changes = watch_signals(&connection, Arc::clone(&boards))?;
         Ok(Self {
             connection,
             objects,
@@ -78,6 +82,7 @@ impl Bluez {
             halves: HashMap::new(),
             synced: HashSet::new(),
             changes,
+            boards,
         })
     }
 
@@ -156,6 +161,12 @@ impl Backend for Bluez {
                     .map(|(_, properties)| properties)?;
                 Some((path.to_string(), sighting(path.as_str(), properties)))
             })
+            .collect();
+
+        *self.boards.lock().unwrap() = devices
+            .iter()
+            .filter(|(_, sighting)| identity::is_zsa_board(sighting))
+            .map(|(path, _)| path.clone())
             .collect();
 
         // Housekeeping: a board that is no longer connected has no GATT tree to
@@ -412,8 +423,12 @@ fn keep(tracked: &mut HashSet<String>, connected: &[&str]) {
 /// Anything it emits is worth a look: `InterfacesAdded` and `InterfacesRemoved`
 /// for devices and their GATT trees, `PropertiesChanged` for connection state,
 /// rssi and the battery values notifications refresh. Which one it was does not
-/// matter, since the answer is always to read the tree again.
-fn watch_signals(connection: &Connection) -> Result<Receiver<()>, BleError> {
+/// matter, since the answer is always to read the tree again. Why one of
+/// `boards` disconnected is logged on the way.
+fn watch_signals(
+    connection: &Connection,
+    boards: Arc<Mutex<HashSet<String>>>,
+) -> Result<Receiver<()>, BleError> {
     let rule = MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
         .sender(BLUEZ)
@@ -426,8 +441,13 @@ fn watch_signals(connection: &Connection) -> Result<Receiver<()>, BleError> {
         .name("zapp-ble-dbus".into())
         .spawn(move || {
             for message in signals {
-                if message.is_err() {
+                let Ok(message) = message else {
                     continue;
+                };
+                if let Some((path, reason)) = disconnect(&message) {
+                    if boards.lock().unwrap().contains(&path) {
+                        log::debug!("{path} disconnected: {reason}");
+                    }
                 }
                 if tx.send(()).is_err() {
                     break;
@@ -437,6 +457,19 @@ fn watch_signals(connection: &Connection) -> Result<Receiver<()>, BleError> {
         .map_err(platform)?;
 
     Ok(rx)
+}
+
+/// The device and reason in a `Device1.Disconnected` signal, which BlueZ sends
+/// since 5.82.
+fn disconnect(message: &zbus::Message) -> Option<(String, String)> {
+    let header = message.header();
+    if header.interface()?.as_str() != DEVICE || header.member()?.as_str() != "Disconnected" {
+        return None;
+    }
+    let path = header.path()?.to_string();
+    let (reason, text): (String, String) = message.body().deserialize().ok()?;
+    let reason = reason.strip_prefix("org.bluez.Reason.").unwrap_or(&reason);
+    Some((path, format!("{text} [{reason}]")))
 }
 
 /// One interface's properties, if an object carries it.
@@ -624,6 +657,23 @@ mod tests {
                 read: true
             }
         );
+    }
+
+    #[test]
+    fn a_disconnect_signal_gives_its_reason() {
+        let path = "/org/bluez/hci0/dev_E8_6B_FC_47_E2_64";
+        let signal = |member: &str| {
+            zbus::Message::signal(path, DEVICE, member)
+                .and_then(|signal| {
+                    signal.build(&("org.bluez.Reason.Timeout", "Connection timeout"))
+                })
+                .expect("a signal")
+        };
+        assert_eq!(
+            disconnect(&signal("Disconnected")),
+            Some((path.into(), "Connection timeout [Timeout]".into()))
+        );
+        assert_eq!(disconnect(&signal("Other")), None);
     }
 
     #[test]
