@@ -11,6 +11,7 @@ use zapp_core::hid::{BLOB_EVENTS, BLOB_FREEZE, BlobRead, HidConnection};
 
 pub mod devices;
 pub mod diag;
+pub mod events;
 pub mod freeze;
 
 /// What goes into the file.

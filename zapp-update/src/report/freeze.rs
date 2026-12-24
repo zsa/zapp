@@ -28,11 +28,12 @@ pub fn read_with(
     limit: usize,
     other: &mut dyn FnMut(HidEvent),
 ) -> BlobRead {
-    read_blob(which, limit, |offset| ask(conn, which, offset, other))
+    read_blob(which, limit, |offset| read_chunk(conn, which, offset, other))
 }
 
-/// One chunk: `None` for no answer, `Some(Err(()))` for an unknown command.
-fn ask(
+/// One chunk of blob `which`, every other event to `other`: `None` for no
+/// answer, `Some(Err(()))` for an unknown command.
+pub fn read_chunk(
     conn: &HidConnection,
     which: u8,
     offset: u16,
